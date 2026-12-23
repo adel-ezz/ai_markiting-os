@@ -44,7 +44,7 @@
     "@swc/core": "1.16.30",
     "@types/cookie-parser": "1.4.10",
     "@types/express": "5.0.6",
-    "@types/node": "22.20.8",
+    "@types/node": "26.6.12",
     "@types/pg": "8.23.1",
     "@types/supertest": "7.2.1",
     "drizzle-kit": "0.31.11",
