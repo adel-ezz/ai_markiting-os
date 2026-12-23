@@ -1,0 +1,21 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          { "text": "Planning", "thought": true },
+          {
+            "functionCall": {
+              "id": "fc_fixture_01",
+              "name": "campaigns_list",
+              "args": { "status": "active" }
+            }
+          }
+        ]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": { "promptTokenCount": 590, "candidatesTokenCount": 18, "thoughtsTokenCount": 30 }
+}

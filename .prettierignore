@@ -1,0 +1,7 @@
+pnpm-lock.yaml
+dist
+coverage
+apps/web/playwright-report
+apps/web/test-results
+apps/api/drizzle
+apps/api/src/security/common-passwords.data.ts

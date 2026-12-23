@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Local-only development credentials documented in .env.example / docker-compose.yml / CI"
+regexes = ['''amos_(dev|ci)_password''']

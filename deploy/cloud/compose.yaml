@@ -1,0 +1,139 @@
+# Production deployment on one Linux server with Docker Compose (docs/CLOUD_DEPLOYMENT.md).
+#
+#   cp .env.example .env   # fill in every value, then:
+#   docker compose up -d --build
+#
+# Services: PostgreSQL 16 (private network only), one-off provisioning (least-privilege logins and
+# migrations; idempotent, so it is safe on every start and upgrade), the app (unprivileged,
+# read-only root filesystem), Caddy (automatic HTTPS; the only published ports), nightly database
+# backups and daily retention. Nothing here is a managed or paid service.
+name: amos
+
+x-app: &app
+  image: amos:${AMOS_VERSION:-local}
+  build: { context: ../.., dockerfile: Dockerfile }
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ['no-new-privileges:true']
+  cap_drop: [ALL]
+  networks: [internal]
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PG_SUPERUSER_PASSWORD:?set in .env}
+      POSTGRES_DB: postgres
+    volumes: [db-data:/var/lib/postgresql/data]
+    networks: [internal]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # 1) Owner, database and backup login (deploy/sql/01) as the PostgreSQL superuser.
+  provision:
+    image: postgres:16-alpine
+    depends_on: { db: { condition: service_healthy } }
+    volumes: ['../sql:/sql:ro']
+    environment:
+      PGPASSWORD: ${PG_SUPERUSER_PASSWORD}
+    command: >-
+      psql -X -q -v ON_ERROR_STOP=1 -h db -U postgres -d postgres
+      -v owner_password=${OWNER_DB_PASSWORD:?set in .env}
+      -v backup_password=${BACKUP_DB_PASSWORD:?set in .env}
+      -f /sql/01-database.sql
+    networks: [internal]
+
+  # 2) Migrations as the schema owner.
+  migrate:
+    <<: *app
+    restart: 'no'
+    depends_on: { provision: { condition: service_completed_successfully } }
+    environment:
+      DATABASE_MIGRATION_URL: postgres://amos_owner:${OWNER_DB_PASSWORD}@db:5432/amos
+    command: ['node', 'dist/database/migrate.js']
+
+  # 3) Least-privilege runtime logins (deploy/sql/03) as the schema owner.
+  logins:
+    image: postgres:16-alpine
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    volumes: ['../sql:/sql:ro']
+    environment:
+      PGPASSWORD: ${OWNER_DB_PASSWORD}
+    command: >-
+      psql -X -q -v ON_ERROR_STOP=1 -h db -U amos_owner -d amos
+      -v api_password=${API_DB_PASSWORD:?set in .env}
+      -v maint_password=${MAINT_DB_PASSWORD:?set in .env}
+      -f /sql/03-logins.sql
+    networks: [internal]
+
+  app:
+    <<: *app
+    depends_on: { logins: { condition: service_completed_successfully } }
+    environment: &app-env
+      DATABASE_URL: postgres://amos_api:${API_DB_PASSWORD}@db:5432/amos
+      AMOS_ENCRYPTION_KEYS: ${AMOS_ENCRYPTION_KEYS:?set in .env}
+      APP_BASE_URL: https://${AMOS_DOMAIN:?set in .env}
+      CORS_ORIGINS: https://${AMOS_DOMAIN}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      EMAIL_PROVIDER: smtp
+      EMAIL_FROM: ${EMAIL_FROM:-AI Marketing OS <no-reply@localhost>}
+      SMTP_HOST: ${SMTP_HOST:?set in .env}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      AMOS_LICENSE: ${AMOS_LICENSE:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes: [assets:/data/assets]
+
+  # Daily retention as the maintenance login.
+  retention:
+    <<: *app
+    depends_on: { app: { condition: service_healthy } }
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgres://amos_maint:${MAINT_DB_PASSWORD}@db:5432/amos
+    entrypoint: ['/bin/sh', '-c']
+    command: ['while true; do node dist/cli/retention.js; sleep 86400; done']
+    healthcheck: { disable: true }
+
+  # Nightly pg_dump as the read-only backup login; keeps BACKUP_KEEP_DAYS days.
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on: { app: { condition: service_healthy } }
+    environment:
+      PGPASSWORD: ${BACKUP_DB_PASSWORD}
+      KEEP: ${BACKUP_KEEP_DAYS:-14}
+    volumes: ['${BACKUP_DIR:-./backups}:/backups', './backup.sh:/backup.sh:ro']
+    entrypoint: ['/bin/sh', '/backup.sh']
+    networks: [internal]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: { app: { condition: service_healthy } }
+    ports: ['80:80', '443:443', '443:443/udp']
+    environment:
+      AMOS_DOMAIN: ${AMOS_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [internal, public]
+
+networks:
+  internal: { internal: true }
+  public: {}
+
+volumes:
+  db-data: {}
+  assets: {}
+  caddy-data: {}
+  caddy-config: {}

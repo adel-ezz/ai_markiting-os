@@ -1,0 +1,16 @@
+packages:
+  - apps/*
+  - packages/*
+
+# Only these packages may run install scripts (supply-chain hardening).
+onlyBuiltDependencies:
+  - '@swc/core'
+  - esbuild
+
+# Telemetry postinstall (pulled in by swagger-ui-dist) is intentionally blocked.
+ignoredBuiltDependencies:
+  - '@scarf/scarf'
+
+# Security override: drizzle-kit pulls a legacy esbuild (GHSA-67mh-4wv8-2f99). Verified compatible.
+overrides:
+  '@esbuild-kit/core-utils>esbuild': '0.25.12'

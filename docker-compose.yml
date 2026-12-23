@@ -1,0 +1,19 @@
+# Local development services only. Not a production deployment.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: amos
+      POSTGRES_PASSWORD: amos_dev_password # local-only dev credential
+      POSTGRES_DB: amos
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - amos_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U amos -d amos']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  amos_pg_data:

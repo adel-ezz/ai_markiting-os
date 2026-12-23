@@ -1,0 +1,1 @@
+ALTER TABLE "ad_connections" ADD COLUMN "max_daily_budget_micros" bigint;

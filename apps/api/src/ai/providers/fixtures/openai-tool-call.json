@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-fixture",
+  "object": "chat.completion",
+  "created": 1765000000,
+  "model": "fixture-model",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "refusal": null,
+        "tool_calls": [
+          {
+            "id": "call_fixture_01",
+            "type": "function",
+            "function": { "name": "campaigns_list", "arguments": "{\"status\":\"active\"}" }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": { "prompt_tokens": 640, "completion_tokens": 22, "total_tokens": 662 }
+}

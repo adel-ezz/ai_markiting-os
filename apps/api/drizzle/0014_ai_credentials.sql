@@ -1,0 +1,2 @@
+ALTER TABLE "company_ai_settings" ADD COLUMN "credential_secret_id" uuid;--> statement-breakpoint
+ALTER TABLE "company_ai_settings" ADD CONSTRAINT "company_ai_settings_credential_secret_id_secrets_id_fk" FOREIGN KEY ("credential_secret_id") REFERENCES "public"."secrets"("id") ON DELETE set null ON UPDATE no action;

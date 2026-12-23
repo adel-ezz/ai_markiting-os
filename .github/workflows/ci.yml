@@ -1,0 +1,282 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'claude/**', 'feature/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint, typecheck, test, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: amos
+          POSTGRES_PASSWORD: amos_ci_password
+          POSTGRES_DB: amos
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U amos -d amos" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://amos:amos_ci_password@localhost:5432/amos
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install FFmpeg (video rendering tests; separate process, free)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  e2e:
+    name: Playwright E2E (mocked + full-stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: amos
+          POSTGRES_PASSWORD: amos_ci_password
+          POSTGRES_DB: amos
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U amos -d amos" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      E2E_DATABASE_URL: postgres://amos:amos_ci_password@localhost:5432/amos
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install FFmpeg (video rendering tests; separate process, free)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:shared
+      - run: pnpm --filter @amos/web exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+
+  security:
+    name: Dependency audit, licenses, secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --audit-level high
+      - run: pnpm check:licenses
+      - name: Gitleaks secret scan (OSS binary, no license key required)
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          curl -sSfL -o gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tgz gitleaks
+          ./gitleaks git . --no-banner --redact --exit-code 1
+
+  dast:
+    name: DAST (OWASP ZAP API scan, authenticated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: amos
+          POSTGRES_PASSWORD: amos_ci_password
+          POSTGRES_DB: amos
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U amos -d amos" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgres://amos:amos_ci_password@localhost:5432/amos
+      NODE_ENV: test
+      API_PORT: '3000'
+      SWAGGER_ENABLED: 'true'
+      ALLOW_SELF_REGISTRATION: 'true'
+      RATE_LIMIT_MAX: '100000'
+      AUTH_RATE_LIMIT_MAX: '100000'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:shared && pnpm --filter @amos/api build
+      - name: Start the API (synthetic data, throwaway key)
+        run: |
+          export AMOS_ENCRYPTION_KEYS="1:$(openssl rand -base64 32)"
+          cd apps/api && node dist/database/migrate.js
+          nohup node dist/main.js > ../../api.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:3000/api/v1/health > /dev/null && exit 0; sleep 1; done
+          cat ../../api.log; exit 1
+      - name: Prepare scan session and tenant-pinned OpenAPI document
+        run: node scripts/dast/prepare.mjs http://127.0.0.1:3000 openapi-dast.json >> "$GITHUB_ENV"
+      - name: OWASP ZAP API scan (official image)
+        run: |
+          chmod a+rw . && touch zap-report.json zap-report.html && chmod a+rw zap-report.*
+          docker run --rm --network host -v "$PWD:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py -t /zap/wrk/openapi-dast.json -f openapi -O http://127.0.0.1:3000 \
+            -c .zap/rules.tsv -I -J zap-report.json -r zap-report.html \
+            -z "-config scanner.maxScanDurationInMins=20 \
+              -config replacer.full_list(0).description=session -config replacer.full_list(0).enabled=true \
+              -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie \
+              -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${ZAP_COOKIE} \
+              -config replacer.full_list(1).description=csrf -config replacer.full_list(1).enabled=true \
+              -config replacer.full_list(1).matchtype=REQ_HEADER -config replacer.full_list(1).matchstr=x-csrf-token \
+              -config replacer.full_list(1).regex=false -config replacer.full_list(1).replacement=${ZAP_CSRF}"
+      - name: Gate on high-risk findings
+        run: node scripts/dast/summary.mjs zap-report.json
+      - name: API log (on failure)
+        if: failure()
+        run: tail -n 200 api.log
+
+  install-drill:
+    name: Clean install and backup/restore drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      source:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: drill_source_password }
+        ports: ['5440:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+      target:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: drill_target_password }
+        ports: ['5441:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: PostgreSQL 16 client tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql-client-16
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Drill (install, least-privilege start, maintenance, backup, restore, decryption)
+        env:
+          PG_BIN: /usr/lib/postgresql/16/bin
+          SOURCE_SUPERUSER_URL: postgres://postgres:drill_source_password@127.0.0.1:5440/postgres
+          TARGET_SUPERUSER_URL: postgres://postgres:drill_target_password@127.0.0.1:5441/postgres
+        run: node scripts/ops/install-restore-drill.mjs
+
+  container:
+    name: Container image build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: container_ci_password }
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      PSQL: docker run --rm --network host -v ${{ github.workspace }}/deploy/sql:/sql postgres:16-alpine psql -X -q -v ON_ERROR_STOP=1
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t amos:ci .
+      - name: Provision the database exactly as documented (deploy/sql)
+        run: |
+          $PSQL -v owner_password=ci_owner -v backup_password=ci_backup -d postgres://postgres:container_ci_password@127.0.0.1:5432/postgres -f /sql/01-database.sql
+          docker run --rm --network host -e DATABASE_MIGRATION_URL=postgres://amos_owner:ci_owner@127.0.0.1:5432/amos amos:ci node dist/database/migrate.js
+          $PSQL -v api_password=ci_api -v maint_password=ci_maint -d postgres://amos_owner:ci_owner@127.0.0.1:5432/amos -f /sql/03-logins.sql
+      - name: Run in production mode as the least-privileged login
+        run: |
+          docker run -d --name amos --network host \
+            -e DATABASE_URL=postgres://amos_api:ci_api@127.0.0.1:5432/amos \
+            -e AMOS_ENCRYPTION_KEYS="1:$(openssl rand -base64 32)" \
+            -e APP_BASE_URL=https://amos.example.test -e CORS_ORIGINS=https://amos.example.test \
+            -e EMAIL_PROVIDER=smtp -e SMTP_HOST=smtp.example.test amos:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:3000/api/v1/health/ready && break; sleep 2; done
+          curl -fs http://127.0.0.1:3000/api/v1/health/ready | grep -q '"database":"up"'
+          curl -fs http://127.0.0.1:3000/ | grep -q 'AI Marketing OS'
+          test "$(docker exec amos id -u)" != "0"
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs amos || true
+
+  compose:
+    name: Cloud compose stack (HTTPS proxy, provisioning, backups)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure (random secrets, AMOS_DOMAIN=localhost => Caddy local CA)
+        working-directory: deploy/cloud
+        run: |
+          r() { openssl rand -hex 18; }
+          {
+            echo "AMOS_DOMAIN=localhost"
+            echo "PG_SUPERUSER_PASSWORD=$(r)"; echo "OWNER_DB_PASSWORD=$(r)"; echo "API_DB_PASSWORD=$(r)"
+            echo "MAINT_DB_PASSWORD=$(r)"; echo "BACKUP_DB_PASSWORD=$(r)"
+            echo "AMOS_ENCRYPTION_KEYS=1:$(openssl rand -base64 32)"
+            echo "SMTP_HOST=smtp.example.test"
+          } > .env
+      - name: Start the stack
+        working-directory: deploy/cloud
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 90); do curl -fsk https://localhost/api/v1/health/ready >/dev/null && break; sleep 3; done
+          docker compose ps -a
+      - name: Verify HTTPS, least privilege and backups
+        working-directory: deploy/cloud
+        run: |
+          curl -fsk https://localhost/api/v1/health/ready | grep -q '"database":"up"'
+          curl -fsk https://localhost/ | grep -q 'AI Marketing OS'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/)" = 308
+          test "$(docker compose exec -T app id -u)" != "0"
+          ! docker compose exec -T app sh -c 'touch /app/probe' 2>/dev/null
+          # The database is not published on the host.
+          ! (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null
+          for i in $(seq 1 30); do docker compose logs backup | grep -q 'backup written' && break; sleep 2; done
+          docker compose logs backup | grep -q 'backup written'
+          docker compose exec -T backup sh -c 'pg_restore --list /backups/amos-*.dump | grep -q "TABLE public users"'
+          # Restart the app, then re-run the whole stack: provisioning and migrations are idempotent.
+          docker compose restart app
+          for i in $(seq 1 60); do curl -fsk https://localhost/api/v1/health/ready >/dev/null && break; sleep 3; done
+          docker compose up -d
+          for i in $(seq 1 60); do curl -fsk https://localhost/api/v1/health/ready >/dev/null && break; sleep 3; done
+          curl -fsk https://localhost/api/v1/health/ready | grep -q '"database":"up"'
+      - name: Logs on failure
+        if: failure()
+        working-directory: deploy/cloud
+        run: docker compose logs --no-color | tail -200

@@ -1,0 +1,4 @@
+# Exact-fingerprint exceptions only. Each entry must name the commit and explain why it is safe.
+# be143fa: throwaway admin password for the ephemeral Windows CI runner (never a real credential);
+# replaced by a per-run random value in the next commit.
+be143fad0987b1a1a39fdd7d62d09a641d9d9967:.github/workflows/windows.yml:generic-api-key:70

@@ -1,0 +1,139 @@
+name: Windows install
+
+# Real Windows verification of deploy/windows (Phases 14, 24): package, preflight, guided setup
+# (single-computer mode), install as scheduled tasks
+# under LOCAL SERVICE with DPAPI secrets, back up, restore, rotate the key, upgrade, uninstall.
+# Windows minutes cost more, so this runs only when deployment code changes, or on demand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'claude/**']
+    paths:
+      - 'deploy/**'
+      - 'scripts/release/**'
+      - 'apps/api/drizzle/**'
+      - 'apps/api/src/bootstrap.ts'
+      - 'apps/api/src/licensing/**'
+      - '.github/workflows/windows.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: Install, backup, restore, rotate, upgrade, uninstall
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Package release
+        run: node scripts/release/package.mjs "$env:RUNNER_TEMP\amos-release"
+      - name: Release archive (Windows x64 build, kept 30 days)
+        run: |
+          $v = (Get-Content "$env:RUNNER_TEMP\amos-release\VERSION" -TotalCount 1).Trim()
+          Compress-Archive -Path "$env:RUNNER_TEMP\amos-release\*" -DestinationPath "$env:RUNNER_TEMP\amos-$v-win-x64.zip"
+          "AMOS_VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v7
+        with:
+          name: amos-${{ env.AMOS_VERSION }}-win-x64
+          path: ${{ runner.temp }}/amos-${{ env.AMOS_VERSION }}-win-x64.zip
+          retention-days: 30
+          if-no-files-found: error
+      - name: Start the runner's PostgreSQL
+        run: |
+          $svc = Get-Service -Name 'postgresql*' | Select-Object -First 1
+          Set-Service -Name $svc.Name -StartupType Manual
+          Start-Service -Name $svc.Name
+          & "$env:PGBIN\psql.exe" --version
+      - name: Preflight checks
+        run: |
+          & "$env:RUNNER_TEMP\amos-release\deploy\windows\preflight.ps1" -PgBin $env:PGBIN
+          if ($LASTEXITCODE -ne 0) { throw 'preflight failed on a ready machine' }
+      - name: Guided setup (non-interactive, single-computer mode, no license => read-only)
+        run: |
+          $pg = ConvertTo-SecureString $env:PG_PASSWORD -AsPlainText -Force
+          # Random per run so no credential-like literal lives in the repository.
+          $admin = ConvertTo-SecureString ('Drill-' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          & "$env:RUNNER_TEMP\amos-release\deploy\windows\setup.ps1" -NonInteractive -Mode local -Port 8080 `
+            -PgBin $env:PGBIN -PgSuperuserPassword $pg -SmtpHost smtp.example.test -SmtpUser amos `
+            -AdminEmail admin@example.test -AdminPassword $admin
+          $cfg = Get-Content 'C:\ProgramData\AMOS\config\amos.env'
+          if (-not ($cfg -match '^APP_BASE_URL=http://localhost:8080$')) { throw 'local mode URL not configured' }
+          # A second run must refuse: the installation exists.
+          & "$env:RUNNER_TEMP\amos-release\deploy\windows\preflight.ps1" -PgBin $env:PGBIN -Quiet
+          if ($LASTEXITCODE -eq 0) { throw 'preflight did not detect the existing installation' }
+          # The expected non-zero exit above must not become the step's result.
+          exit 0
+        env:
+          PG_PASSWORD: root # documented default of the hosted runner image's PostgreSQL
+      - name: Verify the running installation
+        run: |
+          $health = Invoke-RestMethod http://127.0.0.1:8080/api/v1/health/ready
+          if ($health.checks.database -ne 'up') { throw 'database not up' }
+          $web = Invoke-WebRequest http://127.0.0.1:8080/ -UseBasicParsing
+          if ($web.Content -notmatch 'AI Marketing OS') { throw 'web app not served' }
+          $task = Get-ScheduledTask -TaskPath '\AMOS\' -TaskName 'API'
+          if ($task.Principal.UserId -notmatch 'LOCAL SERVICE') { throw "API task runs as $($task.Principal.UserId)" }
+          $acl = (Get-Acl 'C:\ProgramData\AMOS\config\secrets.dpapi').Access | ForEach-Object { $_.IdentityReference.Value }
+          if ($acl | Where-Object { $_ -match 'Users|Everyone' }) { throw "secrets readable by: $($acl -join ', ')" }
+          $raw = [IO.File]::ReadAllText('C:\ProgramData\AMOS\config\secrets.dpapi')
+          if ($raw -match 'AMOS_ENCRYPTION_KEYS') { throw 'secrets file is not encrypted' }
+          $local = Invoke-RestMethod http://localhost:8080/api/v1/health/ready
+          if ($local.checks.database -ne 'up') { throw 'not reachable at http://localhost:8080' }
+          & "C:\Program Files\AMOS\releases\$(Get-Content 'C:\Program Files\AMOS\current.txt')\deploy\windows\amos-cli.ps1" -Command retention
+          if ($LASTEXITCODE -ne 0) { throw 'retention failed' }
+      - name: Backup and restore
+        run: |
+          $scripts = "C:\Program Files\AMOS\releases\$(Get-Content 'C:\Program Files\AMOS\current.txt')\deploy\windows"
+          & "$scripts\backup.ps1" -Label drill
+          $backup = Get-ChildItem 'C:\ProgramData\AMOS\backups' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not (Test-Path "$($backup.FullName)\amos.dump")) { throw 'no dump' }
+          $pw = ConvertTo-SecureString $env:PG_PASSWORD -AsPlainText -Force
+          & "$scripts\restore.ps1" -BackupDir $backup.FullName -PgSuperuserPassword $pw
+          $env:PGPASSWORD = $env:PG_PASSWORD
+          $admins = & "$env:PGBIN\psql.exe" -h 127.0.0.1 -U postgres -d amos -tAc "SELECT count(*) FROM users WHERE is_platform_admin"
+          if ([int]$admins -ne 1) { throw "expected the admin after restore, found $admins" }
+        env:
+          PG_PASSWORD: root
+      - name: Rotate the master key
+        run: |
+          & "C:\Program Files\AMOS\releases\$(Get-Content 'C:\Program Files\AMOS\current.txt')\deploy\windows\rotate-key.ps1" -Retire
+          & "C:\Program Files\AMOS\releases\$(Get-Content 'C:\Program Files\AMOS\current.txt')\deploy\windows\export-master-key.ps1" -Destination "$env:RUNNER_TEMP\master.key"
+          if ((Get-Content "$env:RUNNER_TEMP\master.key") -notmatch '^2:') { throw 'expected only key version 2 after retiring' }
+          Remove-Item "$env:RUNNER_TEMP\master.key"
+      - name: Upgrade to a newer release (integrity check, migrate, switch)
+        run: |
+          $next = "$env:RUNNER_TEMP\amos-release-next"
+          Copy-Item -Recurse "$env:RUNNER_TEMP\amos-release" $next
+          Set-Content "$next\VERSION" '0.0.0-upgrade-drill' -NoNewline
+          $hash = (Get-FileHash -Algorithm SHA256 "$next\VERSION").Hash.ToLowerInvariant()
+          (Get-Content "$next\MANIFEST.sha256") -replace '^[0-9a-f]{64}  VERSION$', "$hash  VERSION" | Set-Content "$next\MANIFEST.sha256"
+          Add-Content "$next\web\index.html" '<!-- tampered -->'
+          $failed = $false
+          try { & "$next\deploy\windows\upgrade.ps1" } catch { $failed = $_.Exception.Message -match 'Integrity check failed' }
+          if (-not $failed) { throw 'a tampered release was not rejected' }
+          Copy-Item -Force "$env:RUNNER_TEMP\amos-release\web\index.html" "$next\web\index.html"
+          & "$next\deploy\windows\upgrade.ps1"
+          if ((Get-Content 'C:\Program Files\AMOS\current.txt') -ne '0.0.0-upgrade-drill') { throw 'current release not switched' }
+          Invoke-RestMethod http://127.0.0.1:8080/api/v1/health/ready | Out-Null
+      - name: Uninstall
+        run: |
+          & "$env:RUNNER_TEMP\amos-release\deploy\windows\uninstall.ps1" -RemoveData
+          if (Get-ScheduledTask -TaskPath '\AMOS\' -ErrorAction SilentlyContinue) { throw 'tasks left behind' }
+      - name: Logs on failure
+        if: failure()
+        run: Get-ChildItem 'C:\ProgramData\AMOS\logs' -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "== $($_.Name)"; Get-Content $_.FullName -Tail 80 }
